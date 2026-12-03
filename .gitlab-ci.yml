@@ -1,0 +1,202 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: "$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS"
+      when: never
+    - if: "$CI_COMMIT_BRANCH"
+    - if: "$CI_COMMIT_TAG"
+
+stages:
+  - prepare
+  - quality
+  - test
+  - build
+  - e2e
+  - accessibility
+
+variables:
+  BUN_INSTALL_CACHE_DIR: "$CI_PROJECT_DIR/.bun/install/cache"
+  NEXT_TELEMETRY_DISABLED: "1"
+  PLAYWRIGHT_BROWSERS_PATH: "$CI_PROJECT_DIR/.cache/ms-playwright"
+
+default:
+  interruptible: true
+
+.bun-job:
+  image: oven/bun:1.4.5
+  cache:
+    key:
+      files:
+        - bun.lock
+      prefix: bun-1.4.5
+    paths:
+      - .bun/install/cache/
+    policy: pull
+  before_script:
+    - bun --version
+    - bun install --frozen-lockfile
+
+install-dependencies:
+  extends: .bun-job
+  stage: prepare
+  cache:
+    policy: pull-push
+  script:
+    - echo "Dependency cache warmed."
+
+biome:
+  extends: .bun-job
+  stage: quality
+  needs:
+    - job: install-dependencies
+      artifacts: false
+  script:
+    - bun run lint
+
+oxlint:
+  extends: .bun-job
+  stage: quality
+  needs:
+    - job: install-dependencies
+      artifacts: false
+  script:
+    - bun run lint:oxlint
+
+stylelint:
+  extends: .bun-job
+  stage: quality
+  needs:
+    - job: install-dependencies
+      artifacts: false
+  script:
+    - bun run lint:styles
+
+knip:
+  extends: .bun-job
+  stage: quality
+  needs:
+    - job: install-dependencies
+      artifacts: false
+  script:
+    - bun run knip
+
+format:
+  extends: .bun-job
+  stage: quality
+  needs:
+    - job: install-dependencies
+      artifacts: false
+  script:
+    - bun run format:check
+
+typecheck:
+  extends: .bun-job
+  stage: quality
+  needs:
+    - job: install-dependencies
+      artifacts: false
+  script:
+    - bun run typecheck
+
+commitlint:
+  extends: .bun-job
+  stage: quality
+  variables:
+    GIT_DEPTH: "0"
+  needs:
+    - job: install-dependencies
+      artifacts: false
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - |
+      if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ]; then
+        bunx commitlint \
+          --from "$CI_MERGE_REQUEST_DIFF_BASE_SHA" \
+          --to "$CI_COMMIT_SHA" \
+          --verbose
+      elif [ -n "${CI_COMMIT_BEFORE_SHA:-}" ] \
+        && [ "$CI_COMMIT_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+        bunx commitlint \
+          --from "$CI_COMMIT_BEFORE_SHA" \
+          --to "$CI_COMMIT_SHA" \
+          --verbose
+      else
+        echo "No commit range is available for this pipeline; skipping commitlint."
+      fi
+
+unit-tests:
+  extends: .bun-job
+  stage: test
+  needs:
+    - job: install-dependencies
+      artifacts: false
+  script:
+    - bun run test:coverage
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - coverage/
+
+next-build:
+  extends: .bun-job
+  stage: build
+  needs:
+    - job: install-dependencies
+      artifacts: false
+  script:
+    - bun run build
+
+storybook-build:
+  extends: .bun-job
+  stage: build
+  needs:
+    - job: install-dependencies
+      artifacts: false
+  script:
+    - bun run build-storybook
+  artifacts:
+    when: on_success
+    expire_in: 7 days
+    paths:
+      - storybook-static/
+
+playwright-e2e:
+  extends: .bun-job
+  stage: e2e
+  needs:
+    - job: install-dependencies
+      artifacts: false
+  script:
+    - bunx playwright install --with-deps chromium
+    - bun run test:e2e
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - playwright-report/
+      - test-results/
+
+lighthouse-accessibility:
+  extends: .bun-job
+  stage: accessibility
+  needs:
+    - job: install-dependencies
+      artifacts: false
+  script:
+    - bunx playwright install --with-deps chromium
+    - bun run build
+    - |
+      CHROME_PATH="$(find "$PLAYWRIGHT_BROWSERS_PATH" -type f -name chrome -print -quit)"
+      if [ -z "$CHROME_PATH" ]; then
+        echo "Playwright Chromium executable was not found."
+        exit 1
+      fi
+      export CHROME_PATH
+      bunx @lhci/cli@0.15.1 autorun --config=./lighthouserc.json
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - .lighthouseci/
